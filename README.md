@@ -14,6 +14,8 @@
 
 3. 打开 Zotero 的「工具 → 插件」，把下载的 `.xpi` 拖入插件窗口并确认安装。以后更新时可从同一发布页下载新版。
 
+需要安装旧版时，可以按版本号下载原始 XPI。[历史版本下载页](https://github.com/wwqmovie/zotero-bilingual-pdf/releases/tag/historical-builds)
+
 ## 第一次翻译
 
 1. 在 Zotero 的「编辑 → 设置 → 全文双语 PDF」选择 DeepSeek 或 OpenAI，在对应的密钥框中填写该平台的 API 密钥。DeepSeek 默认用 `deepseek-flash`，OpenAI 默认用 `gpt-4.1-mini`。还可以选择「添加自定义 API…」，填写兼容 Chat Completions 的地址和模型名。
