@@ -2,6 +2,7 @@
 __pycache__/
 *.py[cod]
 *.pdf
+!/docs/examples/phantom-demo-en.pdf
 *.sqlite
 *.sqlite-*
 .env
