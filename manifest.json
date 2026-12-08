@@ -1,0 +1,15 @@
+{
+  "manifest_version": 2,
+  "name": "全文双语 PDF",
+  "version": "1.3.2",
+  "author": "Local Zotero Tools",
+  "description": "通过自己的 OpenAI 兼容 API 翻译英文论文，保存左英右中的 PDF 附件。",
+  "applications": {
+    "zotero": {
+      "id": "bilingual-paper@local.zotero",
+      "update_url": "https://bilingual-paper.invalid/updates.json",
+      "strict_min_version": "10.0",
+      "strict_max_version": "10.*"
+    }
+  }
+}

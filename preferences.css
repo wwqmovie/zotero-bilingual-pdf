@@ -1,0 +1,8 @@
+#bilingual-paper-settings { max-width: 42rem; line-height: 1.55; }
+#bilingual-paper-settings form { display: grid; gap: 0.85rem; }
+#bilingual-paper-settings fieldset { display: grid; gap: 0.85rem; padding: 0; margin: 0; border: 0; min-width: 0; }
+#bilingual-paper-settings label { display: grid; gap: 0.25rem; font-weight: 600; }
+#bilingual-paper-settings :is(input, select) { box-sizing: border-box; width: 100%; padding: 0.45rem 0.6rem; font: inherit; font-weight: 400; }
+#bilingual-paper-settings button { margin-inline-end: 0.6rem; }
+#bilingual-paper-settings small { color: var(--fill-secondary, inherit); }
+#bilingual-paper-settings p[role="status"] { min-height: 1.5rem; }
