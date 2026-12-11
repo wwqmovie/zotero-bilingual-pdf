@@ -22,7 +22,7 @@ class LayoutTests(unittest.TestCase):
     def test_legacy_pair_rebuild_preserves_original_left_and_numeric_positions(self):
         with TemporaryDirectory() as tmp:
             directory = Path(tmp)
-            original, pair, final = (directory / p for p in ("en.pdf", "old.pdf", "result.pdf"))
+            original, pair, final, mono = (directory / p for p in ("en.pdf", "old.pdf", "result.pdf", "chinese.pdf"))
             area = pymupdf.Rect(25, 48, 240, 115)
             with pymupdf.open() as doc:
                 page = doc.new_page(width=270, height=200)
@@ -36,13 +36,17 @@ class LayoutTests(unittest.TestCase):
                 page.insert_text((358.3, 90), "76.83", fontname="hebo", fontsize=8)
                 restore_numeric_positions(source[0], page, [area], offset=270)
                 doc.save(pair)
-            self.assertEqual(assemble(original, original, pair, final, paired_input=True), (1, []))
-            with pymupdf.open(original) as source, pymupdf.open(final) as actual:
+            targets = {"bilingual": final, "chinese": mono}
+            self.assertEqual(assemble(original, original, pair, targets, paired_input=True), (1, []))
+            with pymupdf.open(original) as source, pymupdf.open(final) as actual, pymupdf.open(mono) as chinese:
                 en, both = source[0], actual[0]
                 self.assertEqual(en.get_pixmap().samples, both.get_pixmap(clip=en.rect).samples)
                 xs = [r.x0-270 for r in both.search_for("76.83") if r.x0 >= 270]
                 self.assertEqual(len(xs), 1)
                 self.assertAlmostEqual(xs[0], en.search_for("76.83")[0].x0, places=2)
+                self.assertEqual(chinese[0].rect, en.rect)
+                self.assertNotIn("Old left-side content", chinese[0].get_text())
+                self.assertAlmostEqual(chinese[0].search_for("76.83")[0].x0, xs[0], places=2)
 
     def test_unfamiliar_body_font_recognized_without_changing_equation_or_code_faces(self):
         with pymupdf.open() as sample:
@@ -96,7 +100,7 @@ class LayoutTests(unittest.TestCase):
                 page = document.new_page(width=510, height=360)
                 page.insert_text((40, 65), "中文样稿", fontname="china-s")
                 document.save(translated)
-            self.assertEqual(assemble(source, source, translated, result), (1, []))
+            self.assertEqual(assemble(source, source, translated, {"bilingual": result}), (1, []))
             with pymupdf.open(source) as original, pymupdf.open(result) as pair:
                 left = original[0]
                 plain = left.get_pixmap()
@@ -126,21 +130,47 @@ class LayoutTests(unittest.TestCase):
                 thread.start()
                 try:
                     job = dict(action="translate", baseURL=f"http://127.0.0.1:{server.server_port}/v1",
-                               key="local-test-only", model="layout-fixture-regression", input=str(source), work=str(folder))
+                               key="local-test-only", model="layout-fixture-regression", input=str(source),
+                               work=str(folder), outputs=["bilingual", "chinese"])
                     proc = subprocess.run([sys.executable, str(ROOT / "worker.py")], input=json.dumps(job),
                                           text=True, capture_output=True, timeout=180)
                     self.assertEqual(proc.returncode, 0, proc.stdout[-900:])
                 finally:
                     server.shutdown()
                     thread.join()
-            with pymupdf.open(source) as original, pymupdf.open(folder / "bilingual.pdf") as pair:
+            cached = folder / "cached"
+            cached.mkdir()
+            job = dict(action="translate", input=str(source), work=str(cached), outputs=["chinese"],
+                       cached={"format": "bilingual", "path": str(folder / "bilingual.pdf")})
+            proc = subprocess.run([sys.executable, str(ROOT / "worker.py")], input=json.dumps(job),
+                                  text=True, capture_output=True, timeout=45)
+            self.assertEqual(proc.returncode, 0, proc.stdout[-900:])
+            rebuilt = folder / "rebuilt"
+            rebuilt.mkdir()
+            job.update(work=str(rebuilt), outputs=["bilingual"],
+                       cached={"format": "chinese", "path": str(cached / "chinese.pdf")})
+            proc = subprocess.run([sys.executable, str(ROOT / "worker.py")], input=json.dumps(job),
+                                  text=True, capture_output=True, timeout=45)
+            self.assertEqual(proc.returncode, 0, proc.stdout[-900:])
+            with (pymupdf.open(source) as original, pymupdf.open(folder / "bilingual.pdf") as pair,
+                  pymupdf.open(folder / "chinese.pdf") as mono, pymupdf.open(cached / "chinese.pdf") as from_pair,
+                  pymupdf.open(rebuilt / "bilingual.pdf") as from_mono):
                 self.assertEqual(len(pair), len(original))
-                self.assertEqual(pair.get_toc(), original.get_toc())
-                for en, both in zip(original, pair):
+                for document in (pair, mono, from_pair, from_mono):
+                    self.assertEqual(document.get_toc(), original.get_toc())
+                    self.assertEqual(len(document), len(original))
+                for en, both, zh, reused_zh, reused_both in zip(original, pair, mono, from_pair, from_mono):
                     w, h = en.rect.width, en.rect.height
                     self.assertEqual(both.rect, pymupdf.Rect(0, 0, w * 2, h))
                     self.assertEqual(en.get_pixmap().samples, both.get_pixmap(clip=en.rect).samples)
-                    self.assertRegex(both.get_text(clip=pymupdf.Rect(w, 0, w * 2, h)), r"[\u3400-\u9fff]")
+                    right = pymupdf.Rect(w, 0, w * 2, h)
+                    self.assertEqual(both.get_pixmap().samples, reused_both.get_pixmap().samples)
+                    for page in (zh, reused_zh):
+                        self.assertEqual(page.rect, en.rect)
+                        self.assertRegex(page.get_text(), r"[\u3400-\u9fff]")
+                        self.assertNotIn("A reading layout test", page.get_text())
+                        self.assertEqual(both.get_pixmap(clip=right).samples, page.get_pixmap().samples)
+                self.assertEqual(len(from_pair[1].get_images()), len(mono[1].get_images()))
                 # Long English line reaches this patch. The shorter Chinese line ends before it.
                 end = pymupdf.Rect(390, 100, 451, 116)
                 self.assertGreater(sum(b < 180 for b in original[1].get_pixmap(clip=end).samples), 160)

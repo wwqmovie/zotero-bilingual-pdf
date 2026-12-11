@@ -32,9 +32,10 @@ test('explicit attachments override the parent and previously generated PDFs are
   const translated = item('pdf', 'previous-EN-ZH.pdf', parent);
   const renamed = item('pdf', 'renamed.pdf', parent);
   renamed.getField = () => '双语对照（左英右中） · a renamed result';
-  const plan = await api.batchSources([parent, supplement, supplement, translated, renamed, item('note', 'Note')]);
+  const chinese = item('pdf', 'previous-ZH-only.pdf', parent);
+  const plan = await api.batchSources([parent, supplement, supplement, translated, renamed, chinese, item('note', 'Note')]);
   assert.equal(plan.duplicates, 2);
-  assert.deepEqual(Array.from(plan.rows, r => r.state), ['waiting', 'skipped', 'skipped', 'skipped']);
+  assert.deepEqual(Array.from(plan.rows, r => r.state), ['waiting', 'skipped', 'skipped', 'skipped', 'skipped']);
   assert.equal(plan.rows[0].sourceID, supplement.id);
 });
 
@@ -45,24 +46,32 @@ test('a batch runs in order with one provider, continues after failure and repor
   let settingsCalls = 0, active = 0;
   const settings = { baseURL: 'https://api.deepseek.com', model: 'same' };
   api.credentials = async () => { settingsCalls++; return settings; };
-  api.translateSource = async (source, config, progress) => {
+  api.translateSource = async (source, config, progress, output) => {
     assert.equal(++active, 1);
     assert.equal(config, settings);
+    assert.equal(output, 'both');
     seen.push(source.id);
     try {
       progress({ stage: '排版', percent: 40 });
       await new Promise(resolve => setImmediate(resolve));
       if (source === docs[1]) throw Error('源文件损坏');
-      return { attachment: { id: source.id + 50 }, reused: source === docs[0], review: source === docs[2] ? [2] : [] };
+      return {
+        attachments: [
+          { format: 'bilingual', item: { id: source.id + 50 } },
+          { format: 'chinese', item: { id: source.id + 100 } },
+        ],
+        reused: source === docs[0], review: source === docs[2] ? [2] : [],
+      };
     } finally { active--; }
   };
-  const rows = await api.translateBatch(docs, {});
+  const rows = await api.translateBatch(docs, {}, 'both');
   assert.equal(settingsCalls, 1);
   assert.deepEqual(seen, docs.map(d => d.id));
   assert.deepEqual(Array.from(rows, r => r.state), ['reused', 'failed', 'saved']);
   assert.equal(rows[1].detail, '源文件损坏');
   assert.match(rows[2].detail, /2/);
   assert.equal(rows[2].attachmentID, docs[2].id + 50);
+  assert.deepEqual(Array.from(rows[2].attachments, a => a.id), [docs[2].id + 50, docs[2].id + 100]);
 });
 
 test('reopening a running batch does not submit twice; stop lets the active document finish', async () => {
@@ -76,7 +85,7 @@ test('reopening a running batch does not submit twice; stop lets the active docu
     calls++;
     started();
     await gate;
-    return { attachment: { id: source.id + 10 }, reused: false, review: [] };
+    return { attachments: [{ format: 'bilingual', item: { id: source.id + 10 } }], reused: false, review: [] };
   };
   const first = api.translateBatch(docs, {});
   await ready;

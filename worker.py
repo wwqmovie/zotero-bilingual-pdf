@@ -10,6 +10,7 @@ import site
 import sys
 from urllib.parse import urlsplit
 from collections import Counter
+from contextlib import ExitStack
 from io import BytesIO
 from itertools import groupby
 from math import ceil, floor
@@ -247,44 +248,88 @@ def searchable_input(source, work):
     return ocr_file
 
 
-def assemble(original, searchable, translated, target, paired_input=False):
+def assemble(original, searchable, translated, targets, paired_input=False):
     chinese = re.compile(r"[\u3400-\u9fff]")
     translated_pages = 0
     review = []
     with (pymupdf.open(original) as left, pymupdf.open(searchable) as text_source,
-          pymupdf.open(translated) as right, pymupdf.open() as output):
+          pymupdf.open(translated) as right, ExitStack() as stack):
         if len(left) != len(right) or not len(left):
             raise JobError("译文页数与原文不一致，已停止保存附件。")
+        documents = {name: stack.enter_context(pymupdf.open()) for name in targets}
         # show_pdf_page embeds vector page content. Flatten visible PDF annotations
         # into this in-memory source copy so printed highlights are kept on the left.
-        if left.has_annots() or left.is_form_pdf:
+        if "bilingual" in documents and (left.has_annots() or left.is_form_pdf):
             left.bake(annots=True, widgets=True)
-        for index, (en, zh) in enumerate(zip(left, right)):
+        # Finish editing the source PDFs before the first graft. MuPDF reuses the
+        # import map on later pages, so adding objects mid-import can invalidate it.
+        for en in left:
             if en.rotation:
                 en.remove_rotation()
+        clips = [None] * len(right)
+        for index, zh in enumerate(right):
             if zh.rotation:
                 zh.remove_rotation()
+            if paired_input:
+                zh_clip = pymupdf.Rect(zh.rect.width / 2, 0, zh.rect.width, zh.rect.height)
+                # Remove the left-side objects before importing the translated page.
+                # A visual crop alone leaves the original resources embedded.
+                zh.clip_to_rect(zh_clip)
+                clips[index] = zh_clip
+        for index, (en, zh) in enumerate(zip(left, right)):
             w, h = en.rect.width, en.rect.height
-            zh_clip = pymupdf.Rect(zh.rect.width/2, 0, zh.rect.width, zh.rect.height) if paired_input else None
-            page = output.new_page(width=2 * w, height=h)
-            if en.get_contents():
-                page.show_pdf_page(pymupdf.Rect(0, 0, w, h), left, index)
-            if zh.get_contents():
-                page.show_pdf_page(pymupdf.Rect(w, 0, 2 * w, h), right, index, clip=zh_clip)
+            zh_clip = clips[index]
+            for name, document in documents.items():
+                offset = w if name == "bilingual" else 0
+                page = document.new_page(width=w + offset, height=h)
+                if offset and en.get_contents():
+                    page.show_pdf_page(pymupdf.Rect(0, 0, w, h), left, index)
+                if zh.get_contents():
+                    page.show_pdf_page(pymupdf.Rect(offset, 0, offset + w, h), right, index, clip=zh_clip)
             if chinese.search(zh.get_text(clip=zh_clip)):
                 translated_pages += 1
             elif len(re.findall(r"[A-Za-z]{3,}", text_source[index].get_text())) >= 15:
                 review.append(index + 1)
         if not translated_pages:
             raise JobError("生成的译文未检测到中文，请检查模型输出或原文的文字识别结果。")
-        if outline := left.get_toc():
-            output.set_toc(outline)
-        output.set_metadata({"title": (left.metadata.get("title") or original.stem) + " | EN-ZH"})
-        output.save(target, garbage=3, deflate=True)
+        outline = left.get_toc()
+        title = left.metadata.get("title") or original.stem
+        for name, document in documents.items():
+            if outline:
+                document.set_toc(outline)
+            suffix = "EN-ZH" if name == "bilingual" else "ZH"
+            document.set_metadata({"title": f"{title} | {suffix}"})
+            document.save(targets[name], garbage=3, deflate=True)
     return translated_pages, review
 
 
-def upgrade_pair(path, original, searchable, work, layout, translator):
+def matches_source(source, translation, paired):
+    width_factor = 2 if paired else 1
+    return 0 < len(source) == len(translation) and not translation.needs_pass and all(
+        abs(page.rect.width - width_factor * original.rect.width) <= .1
+        and abs(page.rect.height - original.rect.height) <= .1
+        for original, page in zip(source, translation)
+    )
+
+
+def reuse_output(source, cached, targets):
+    if not cached:
+        return False
+    path = Path(cached["path"])
+    paired = cached["format"] == "bilingual"
+    try:
+        with pymupdf.open(source) as original, pymupdf.open(path) as translation:
+            if original.needs_pass or not matches_source(original, translation, paired):
+                return False
+        emit("progress", percent=75, stage="正在从已有译本生成 PDF")
+        count, review = assemble(source, source, path, targets, paired_input=paired)
+    except (pymupdf.FileNotFoundError, pymupdf.FileDataError, JobError):
+        return False
+    emit("result", translatedPages=count, review=review, tables=0)
+    return True
+
+
+def upgrade_pair(path, original, searchable, work, layout, translator, targets):
     if not path or not Path(path).is_file():
         return False
     try:
@@ -292,8 +337,7 @@ def upgrade_pair(path, original, searchable, work, layout, translator):
     except (OSError, RuntimeError):
         return False
     with pair, pymupdf.open(searchable) as source:
-        if len(pair) != len(source) or any(abs(p.rect.width-2*s.rect.width)>.1 or
-                abs(p.rect.height-s.rect.height)>.1 for p,s in zip(pair,source)):
+        if not matches_source(source, pair, paired=True):
             return False
         emit("progress", percent=18, stage="复用原有正文译文，识别原表格")
         layout.detect(source)
@@ -302,21 +346,20 @@ def upgrade_pair(path, original, searchable, work, layout, translator):
         intermediate = work/"tables-paired.pdf"
         pair.save(intermediate,garbage=4,deflate=True)
     # PDF text cleaning can affect a whole page. Always rebuild the English half from its original.
-    translated, review = assemble(original, searchable, intermediate, work/"bilingual.pdf", paired_input=True)
-    emit("result", translatedPages=translated, review=review, tables=count)
+    translated, review = assemble(original, searchable, intermediate, targets, paired_input=True)
+    emit("result", translatedPages=translated, review=review, tables=count, upgraded=True)
     return True
 
 
-async def translate(job, translator):
+async def translate(job, translator, targets):
     from babeldoc.format.pdf.high_level import async_translate
     from babeldoc.format.pdf.translation_config import TranslationConfig, WatermarkOutputMode
 
     source = Path(job["input"])
     work = Path(job["work"])
-    emit("progress", percent=1, stage="正在读取 PDF")
     searchable = searchable_input(source, work)
     layout = TableLayout()
-    if upgrade_pair(job.get("previousPair"), source, searchable, work, layout, translator):
+    if upgrade_pair(job.get("previousPair"), source, searchable, work, layout, translator, targets):
         return
     config = TranslationConfig(
         translator=translator, input_file=searchable, lang_in="en", lang_out="zh",
@@ -350,23 +393,32 @@ async def translate(job, translator):
         if tables:
             mono = work/"tables-mono.pdf"
             zh.save(mono,garbage=4,deflate=True)
-    emit("progress", percent=98, stage="正在并排合成并核对页数")
-    count, review = assemble(source, searchable, mono, work / "bilingual.pdf")
+    emit("progress", percent=98, stage="正在生成 PDF 并核对页数")
+    count, review = assemble(source, searchable, mono, targets)
     emit("result", translatedPages=count, review=review, tables=tables)
 
 
 def main():
     job = json.loads(sys.stdin.buffer.readline())
     logging.disable(logging.CRITICAL)
+    test = job["action"] == "test"
+    if not test:
+        formats = job.get("outputs", ["bilingual"])
+        if not isinstance(formats, list) or not formats or any(name not in ("bilingual", "chinese") for name in formats):
+            raise JobError("不支持所选的 PDF 输出格式。")
+        targets = {name: Path(job["work"]) / (name + ".pdf") for name in formats}
+        emit("progress", percent=1, stage="正在读取 PDF")
+        if reuse_output(Path(job["input"]), job.get("cached"), targets):
+            return
     translator = PaperTranslator(job)
     try:
-        if job["action"] == "test":
+        if test:
             answer = translator.do_translate("Water reflects light.")
             if not re.search(r"[\u3400-\u9fff]", answer):
                 raise JobError("API 已响应，但模型未返回中文译文。")
             emit("result", ok=True)
         else:
-            asyncio.run(translate(job, translator))
+            asyncio.run(translate(job, translator, targets))
     finally:
         translator.client.close()
 

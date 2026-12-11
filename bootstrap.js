@@ -17,6 +17,15 @@ const providers = new Map([
   [defaultEndpoint, { label: "OpenAI", model: defaultModel }],
   ["https://api.deepseek.com", { label: "DeepSeek", model: "deepseek-flash" }],
 ]);
+const pdfFormats = {
+  bilingual: { title: "双语对照（左英右中）", suffix: "-EN-ZH", open: "打开双语版" },
+  chinese: { title: "中文版", suffix: "-ZH-only", open: "打开中文版" },
+};
+const outputModes = {
+  bilingual: { formats: ["bilingual"], label: "左英右中", single: "bilingual-paper-translate", batch: "bilingual-paper-batch" },
+  chinese: { formats: ["chinese"], label: "仅中文版", single: "bilingual-paper-translate-chinese", batch: "bilingual-paper-batch-chinese" },
+  both: { formats: ["bilingual", "chinese"], label: "双语及中文版", single: "bilingual-paper-translate-both", batch: "bilingual-paper-batch-both" },
+};
 
 function profileModels() {
   const models = new Map(Array.from(providers, ([base, provider]) => [base, provider.model]));
@@ -179,8 +188,11 @@ async function runEngine(work, options, progress = () => {}) {
 }
 
 function isSourcePDF(item) {
-  return item && !item.deleted && item.isPDFAttachment() && !/-EN-ZH\.pdf$/i.test(item.attachmentFilename || "")
-    && !/^双语对照（左英右中） · /.test(item.getField("title") || "");
+  if (!item || item.deleted || !item.isPDFAttachment()) return false;
+  const filename = (item.attachmentFilename || "").toLowerCase();
+  const title = item.getField("title") || "";
+  return !Object.values(pdfFormats).some(format =>
+    filename.endsWith(format.suffix.toLowerCase() + ".pdf") || title.startsWith(format.title + " · "));
 }
 
 function canTranslate(item) {
@@ -197,7 +209,7 @@ async function sourceFor(item) {
   }
 }
 
-async function translateSource(source, settings, progress) {
+async function translateSource(source, settings, progress, output = "bilingual") {
   if (!isSourcePDF(source) || source.parentItem?.deleted) throw new Error("原 PDF 或论文已移到回收站，或不再可用。");
   const library = Zotero.Libraries.get(source.libraryID);
   if (!library.filesEditable || !library.editable) throw new Error("这个文库没有写入附件的权限。");
@@ -213,59 +225,82 @@ async function translateSource(source, settings, progress) {
     const info = await IOUtils.stat(path);
     const receiptName = "result." + source.libraryID + "." + source.key;
     const sourceAndModel = [info.size, info.lastModified, settings.baseURL, settings.model];
-    const oldFingerprint = JSON.stringify(sourceAndModel);
-    const fingerprint = JSON.stringify([...sourceAndModel, "tables-1"]);
+    const fingerprints = {
+      bilingual: JSON.stringify([...sourceAndModel, "tables-1"]),
+      chinese: JSON.stringify([...sourceAndModel, "tables-1", "chinese"]),
+    };
     let saved;
     try { saved = JSON.parse(getPref(receiptName) || "null"); } catch {}
     const receipts = (Array.isArray(saved) ? saved : [saved]).filter(r => typeof r?.fingerprint === "string" && r?.key);
-    const receipt = receipts.find(r => r.fingerprint === fingerprint);
-    if (receipt) {
-      const existing = Zotero.Items.getByLibraryAndKey(source.libraryID, receipt.key);
-      if (existing && !existing.deleted && await existing.fileExists()) {
-        return { attachment: existing, reused: true, review: [] };
-      }
+    async function savedAttachment(fingerprint) {
+      const receipt = receipts.find(r => r.fingerprint === fingerprint);
+      const item = receipt && Zotero.Items.getByLibraryAndKey(source.libraryID, receipt.key);
+      if (item && !item.deleted && await item.fileExists()) return item;
     }
-    const prior = receipts.find(r => r.fingerprint === oldFingerprint);
-    const oldAttachment = prior && Zotero.Items.getByLibraryAndKey(source.libraryID, prior.key);
-    const previousPair = oldAttachment && !oldAttachment.deleted && await oldAttachment.fileExists()
-      ? await oldAttachment.getFilePathAsync() : undefined;
-    progress({ stage: "正在启动本机排版引擎", percent: 0 });
-    return await withJobDirectory(async work => {
-      const status = await runEngine(work, { ...settings, action: "translate", input: path, previousPair }, progress);
-      if (stopping || source.deleted || source.parentItem?.deleted) throw new Error("任务已停止，或原论文已移到回收站。");
-      const finalPath = PathUtils.join(work, "bilingual.pdf");
-      if (!await IOUtils.exists(finalPath)) throw new Error("未找到已校验的双语 PDF。");
-      const base = source.attachmentFilename.replace(/\.pdf$/i, "").slice(0, 105);
-      const attachment = await Zotero.Attachments.importFromFile({
-        file: finalPath, fileBaseName: base + "-EN-ZH", contentType: "application/pdf",
-        title: "双语对照（左英右中） · " + settings.model + (previousPair ? " · 表格修订版" : "") + " · " + base, libraryID: source.libraryID,
-        ...(source.parentID ? { parentItemID: source.parentID } : { collections: source.getCollections() }),
-      });
+    const formats = outputModes[output].formats;
+    const available = {};
+    for (const format of formats) available[format] = await savedAttachment(fingerprints[format]);
+    const missing = formats.filter(format => !available[format]);
+    let review = [];
+    if (missing.length) {
+      const alternate = Object.keys(pdfFormats).find(format => !missing.includes(format));
+      const cachedItem = alternate && (available[alternate] || await savedAttachment(fingerprints[alternate]));
+      const cachedPath = cachedItem && await cachedItem.getFilePathAsync();
+      const cached = cachedPath ? { format: alternate, path: cachedPath } : undefined;
+      const legacy = await savedAttachment(JSON.stringify(sourceAndModel));
+      const previousPair = legacy && await legacy.getFilePathAsync();
       const current = receipts.filter(r => {
-        if (r.fingerprint === fingerprint) return false;
+        if (missing.some(format => r.fingerprint === fingerprints[format])) return false;
         try {
           const [size, mtime] = JSON.parse(r.fingerprint);
           return size === info.size && mtime === info.lastModified;
         } catch { return false; }
       });
-      current.push({ fingerprint, key: attachment.key });
-      setPref(receiptName, JSON.stringify(current));
-      if (!source.parentID) {
-        await Zotero.DB.executeTransaction(async () => {
-          attachment.addRelatedItem(source);
-          source.addRelatedItem(attachment);
-          await attachment.save();
-          await source.save();
-        });
-      }
-      return { attachment, reused: false, review: status.review };
-    });
+      progress({ stage: "正在启动本机排版引擎", percent: 0 });
+      review = await withJobDirectory(async work => {
+        const status = await runEngine(work, {
+          ...settings, action: "translate", input: path, outputs: missing, cached, previousPair,
+        }, progress);
+        for (const format of missing) {
+          if (!await IOUtils.exists(PathUtils.join(work, format + ".pdf"))) {
+            throw new Error("未找到已校验的" + pdfFormats[format].title + " PDF。");
+          }
+        }
+        const base = source.attachmentFilename.replace(/\.pdf$/i, "").slice(0, 105);
+        for (const format of missing) {
+          if (stopping || source.deleted || source.parentItem?.deleted) {
+            throw new Error("任务已停止，或原论文已移到回收站。");
+          }
+          const { suffix, title } = pdfFormats[format];
+          const attachment = await Zotero.Attachments.importFromFile({
+            file: PathUtils.join(work, format + ".pdf"), fileBaseName: base + suffix, contentType: "application/pdf",
+            title: title + " · " + settings.model + (status.upgraded ? " · 表格修订版" : "") + " · " + base,
+            libraryID: source.libraryID,
+            ...(source.parentID ? { parentItemID: source.parentID } : { collections: source.getCollections() }),
+          });
+          available[format] = attachment;
+          // Keep each successful import reusable if another output fails to save.
+          current.push({ fingerprint: fingerprints[format], key: attachment.key });
+          setPref(receiptName, JSON.stringify(current));
+          if (!source.parentID) {
+            await Zotero.DB.executeTransaction(async () => {
+              attachment.addRelatedItem(source);
+              source.addRelatedItem(attachment);
+              await attachment.save();
+              await source.save();
+            });
+          }
+        }
+        return status.review;
+      });
+    }
+    return { attachments: formats.map(format => ({ format, item: available[format] })), reused: !missing.length, review };
   } finally {
     activeItems.delete(source.id);
   }
 }
 
-async function translate(item, win) {
+async function translate(item, win, output = "bilingual") {
   const source = await sourceFor(item);
   if (!source) throw new Error("请选择一篇带有英文 PDF 的论文，或直接选中原始 PDF 附件。");
   const notice = new Zotero.ProgressWindow({ window: win });
@@ -279,14 +314,16 @@ async function translate(item, win) {
       }
       line.setText(event.stage + " · " + event.percent + "%");
       line.setProgress(event.percent);
-    });
+    }, output);
     if (line) {
       line.setProgress(100);
-      line.setText(result.review.length ? "双语附件已保存，请核对第 " + result.review.join("、") + " 页的译文。" : "双语 PDF 已保存到文库。");
+      const saved = outputModes[output].label + " PDF 已保存到文库。";
+      line.setText(saved + (result.review.length ? "请核对第 " + result.review.join("、") + " 页的译文。" : ""));
       notice.startCloseTimer(result.review.length ? 16000 : 5000);
     }
-    await win.ZoteroPane.selectItem(result.attachment.id);
-    return result.attachment;
+    const selected = result.attachments[0].item;
+    await win.ZoteroPane.selectItem(selected.id);
+    return selected;
   } catch (e) {
     notice.close();
     throw e;
@@ -369,29 +406,35 @@ function renderBatch(job, changed, progressOnly = false) {
   if (!view || view.win.closed || !view.host.isConnected) return;
   while (view.rows.length < job.rows.length) {
     const row = job.rows[view.rows.length];
-    const li = view.element("li"), title = view.element("span"), status = view.element("small"), open = view.element("button");
+    const li = view.element("li"), title = view.element("span"), status = view.element("small"), links = view.element("div");
     title.className = "paper-title";
     title.textContent = row.title;
     title.title = row.filename || row.title;
-    open.textContent = "打开译本";
-    open.addEventListener("click", () => Zotero.Reader.open(row.attachmentID).catch(e => {
-      Services.prompt.alert(view.win, "全文双语 PDF", e.message);
-    }));
-    li.append(title, status, open);
+    links.className = "output-links";
+    li.append(title, status, links);
     view.list.append(li);
-    view.rows.push({ li, status, open });
+    view.rows.push({ li, status, links });
   }
   function update(row, index) {
-    const { li, status, open } = view.rows[index];
+    const { li, status, links } = view.rows[index];
     li.dataset.state = row.state;
     status.textContent = batchLabels[row.state] + (row.detail ? " · " + row.detail : "");
-    open.hidden = !row.attachmentID;
+    if (row.attachments && !links.childElementCount) {
+      for (const { format, id } of row.attachments) {
+        const open = view.element("button");
+        open.textContent = pdfFormats[format].open;
+        open.addEventListener("click", () => Zotero.Reader.open(id).catch(e => {
+          Services.prompt.alert(view.win, "全文双语 PDF", e.message);
+        }));
+        links.append(open);
+      }
+    }
   }
   if (changed) update(changed, changed.index);
   else job.rows.forEach(update);
   if (progressOnly) return;
   view.summary.textContent = batchSummary(job);
-  view.provider.textContent = job.error || job.provider || "";
+  view.provider.textContent = job.error || [outputModes[job.output].label, job.provider].filter(Boolean).join(" · ");
   view.stop.hidden = !job.running;
   view.stop.disabled = job.stopRequested;
   view.stop.textContent = job.stopRequested ? "正在停止…" : "停止后续任务";
@@ -423,8 +466,9 @@ async function runBatch(job, items) {
         const result = await translateSource(Zotero.Items.get(row.sourceID), settings, event => {
           row.detail = event.stage + " · " + event.percent + "%";
           renderBatch(job, row, true);
-        });
-        row.attachmentID = result.attachment.id;
+        }, job.output);
+        row.attachments = result.attachments.map(({ format, item }) => ({ format, id: item.id }));
+        row.attachmentID = row.attachments[0].id;
         row.state = result.reused ? "reused" : "saved";
         row.detail = result.review.length ? "请核对第 " + result.review.join("、") + " 页" : "";
       } catch (err) {
@@ -443,7 +487,7 @@ async function runBatch(job, items) {
   }
 }
 
-async function translateBatch(items, win) {
+async function translateBatch(items, win, output = "bilingual") {
   if (lastBatch?.running) {
     const existing = lastBatch;
     showBatch(existing, win);
@@ -451,7 +495,7 @@ async function translateBatch(items, win) {
     return existing.rows;
   }
   closeBatchView(lastBatch);
-  const job = { rows: [], duplicates: 0, preparing: true, running: true, stopRequested: false };
+  const job = { output, rows: [], duplicates: 0, preparing: true, running: true, stopRequested: false };
   showBatch(job, win);
   lastBatch = job;
   job.done = runBatch(job, Array.from(items));
@@ -528,10 +572,30 @@ function bindSettings(section) {
 }
 
 function addLocale(win) {
-  for (const resource of ["bilingual-paper.ftl", "bilingual-paper-batch.ftl"]) {
+  for (const resource of ["bilingual-paper.ftl", "bilingual-paper-batch.ftl", "bilingual-paper-outputs.ftl"]) {
     win.MozXULElement.insertFTLIfNeeded(resource);
   }
 }
+
+function translationMenu(output, batch) {
+  return {
+    menuType: "menuitem",
+    l10nID: outputModes[output][batch ? "batch" : "single"],
+    onShowing(_event, ctx) {
+      const items = ctx.items || [];
+      ctx.setVisible(batch ? items.length > 1 && items.some(canTranslate) : items.length === 1 && canTranslate(items[0]));
+      if (batch) ctx.setEnabled(!lastBatch?.running);
+    },
+    onCommand(event, ctx) {
+      const win = event.target.ownerGlobal;
+      const task = batch ? translateBatch(ctx.items, win, output) : translate(ctx.items[0], win, output);
+      task.catch(e => {
+        if (!stopping) Services.prompt.alert(win, batch ? "批量翻译" : "全文双语 PDF", e.message);
+      });
+    },
+  };
+}
+
 function install() {}
 function uninstall() {}
 async function startup(data) {
@@ -546,27 +610,7 @@ async function startup(data) {
   for (const win of Zotero.getMainWindows()) addLocale(win);
   menuID = Zotero.MenuManager.registerMenu({
     pluginID: PLUGIN, menuID: "bilingual-paper-translate", target: "main/library/item",
-    menus: [{ menuType: "menuitem", l10nID: "bilingual-paper-translate",
-      onShowing(_event, ctx) { ctx.setVisible(ctx.items?.length === 1 && canTranslate(ctx.items[0])); },
-      onCommand(event, ctx) {
-        const win = event.target.ownerGlobal;
-        translate(ctx.items[0], win).catch(e => {
-          if (!stopping) Services.prompt.alert(win, "全文双语 PDF", e.message);
-        });
-      },
-    }, {
-      menuType: "menuitem", l10nID: "bilingual-paper-batch",
-      onShowing(_event, ctx) {
-        ctx.setVisible(ctx.items?.length > 1 && ctx.items.some(canTranslate));
-        ctx.setEnabled(!lastBatch?.running);
-      },
-      onCommand(event, ctx) {
-        const win = event.target.ownerGlobal;
-        translateBatch(ctx.items, win).catch(e => {
-          if (!stopping) Services.prompt.alert(win, "批量翻译", e.message);
-        });
-      },
-    }, {
+    menus: [...Object.keys(outputModes).flatMap(output => [translationMenu(output, false), translationMenu(output, true)]), {
       menuType: "menuitem", l10nID: "bilingual-paper-batch-status",
       onShowing(_event, ctx) { ctx.setVisible(Boolean(lastBatch)); },
       onCommand(event) { if (lastBatch) showBatch(lastBatch, event.target.ownerGlobal); },
