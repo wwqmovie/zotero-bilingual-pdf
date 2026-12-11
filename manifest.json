@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "全文双语 PDF",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "author": "Local Zotero Tools",
   "description": "通过自己的 OpenAI 兼容 API 翻译英文论文，保存双语或仅中文版 PDF 附件。",
   "applications": {

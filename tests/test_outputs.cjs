@@ -55,10 +55,10 @@ function fixture() {
     return { review: [], reusedFormats };
   };
   const run = (mode, config = settings) => api.translateSource(source, config, () => {}, mode);
-  function seedBilingual() {
+  function seedBilingual(markupChecked) {
     const old = install('OLD', 'paper-EN-ZH.pdf', '双语对照（左英右中） · fixture-model · paper');
     const fingerprint = JSON.stringify([fileInfo.size, fileInfo.lastModified, settings.baseURL, settings.model, 'tables-1']);
-    prefs.set(prefName, JSON.stringify({ fingerprint, key: old.key }));
+    prefs.set(prefName, JSON.stringify({ fingerprint, key: old.key, markupChecked }));
     return old;
   }
   return { api, attachments, files, inputs, imports, run, seedBilingual, settings };
@@ -104,6 +104,17 @@ test('a legacy attachment with leaked markers is replaced in the reuse receipt b
   assert.match(imports[0].title, /排版修订版/);
   assert.equal((await run('bilingual')).attachments[0].item, revision.attachments[0].item);
   assert.equal(imports.length, 1);
+});
+
+test('a PDF checked before the reference repair is checked once more before reuse', async () => {
+  const { inputs, imports, run, seedBilingual } = fixture();
+  const old = seedBilingual(1);
+  const first = await run('bilingual');
+  assert.equal(first.attachments[0].item, old);
+  assert.equal(inputs.length, 1);
+  assert.equal(imports.length, 0);
+  await run('bilingual');
+  assert.equal(inputs.length, 1);
 });
 
 test('the combined output translates once and can retry an interrupted save from the first attachment', async () => {

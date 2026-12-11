@@ -267,25 +267,33 @@ def label_translations(cells, caption, request):
     return result
 
 
+WORD_OR_CHARACTER = r"[A-Za-z0-9]+(?:[-./+:%][A-Za-z0-9]+)*%?|\s+|."
+
+
+def wrap_lines(text, font, size, width, limit, token_pattern=WORD_OR_CHARACTER):
+    # Break only between Chinese characters or whole Latin tokens. Keep compounds, decimals and units intact.
+    tokens = re.findall(token_pattern, text)
+    rows = [""]
+    for token in tokens:
+        candidate = (rows[-1] + token).lstrip()
+        if font.text_length(candidate.rstrip(), fontsize=size) <= width:
+            rows[-1] = candidate
+        elif rows[-1].strip() and len(rows) < limit and font.text_length(token, fontsize=size) <= width:
+            rows.append(token.lstrip())
+        else:
+            return None
+    return [row.strip() for row in rows]
+
+
 def fit_cell(cell, text, font):
     parts = cell.parts
-    # Break only between Chinese characters or whole Latin tokens. Keep compounds, decimals and units intact.
-    tokens = re.findall(r"[A-Za-z0-9]+(?:[-./+:%][A-Za-z0-9]+)*%?|\s+|.",text)
     for scale in (1, .93, .85, .77, .70):
         size = parts[0].size*scale
         if size < min(4.5, parts[0].size*.9):
             continue
-        rows = [""]
-        for t in tokens:
-            candidate = (rows[-1]+t).lstrip()
-            if font.text_length(candidate.rstrip(),fontsize=size) <= cell.width:
-                rows[-1] = candidate
-            elif rows[-1].strip() and len(rows)<len(parts) and font.text_length(t,fontsize=size)<=cell.width:
-                rows.append(t.lstrip())
-            else:
-                break
-        else:
-            return size, [s.strip() for s in rows]
+        rows = wrap_lines(text, font, size, cell.width, len(parts))
+        if rows:
+            return size, rows
     return None
 
 

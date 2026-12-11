@@ -5,6 +5,7 @@ const PLUGIN = "bilingual-paper@local.zotero";
 const PANE = "zotero-prefpane-bilingual-paper";
 const PREF = "extensions.bilingualPaper.";
 const VAULT = "chrome://bilingual-paper";
+const OUTPUT_CHECK_VERSION = 2;
 const activeItems = new Set();
 const processes = new Set();
 let rootURI, menuID, stopping, lastBatch;
@@ -127,7 +128,9 @@ async function runEngine(work, options, progress = () => {}) {
   const python = await pythonPath();
   const script = PathUtils.join(work, "worker.py");
   await IOUtils.writeUTF8(script, Zotero.File.getContentsFromURL(rootURI + "worker.py"));
-  await IOUtils.writeUTF8(PathUtils.join(work, "paper_tables.py"), Zotero.File.getContentsFromURL(rootURI + "paper_tables.py"));
+  for (const module of ["paper_tables.py", "paper_references.py"]) {
+    await IOUtils.writeUTF8(PathUtils.join(work, module), Zotero.File.getContentsFromURL(rootURI + module));
+  }
   const { Subprocess } = ChromeUtils.importESModule("resource://gre/modules/Subprocess.sys.mjs");
   // GUI launches on Windows can have no usable inherited stderr handle.
   const proc = await Subprocess.call({ command: python, arguments: ["-u", script], workdir: work, stderr: "pipe" });
@@ -240,7 +243,7 @@ async function translateSource(source, settings, progress, output = "bilingual")
     const formats = outputModes[output].formats;
     const savedOutputs = {};
     for (const format of formats) savedOutputs[format] = await savedAttachment(fingerprints[format]);
-    const pending = formats.filter(format => savedOutputs[format]?.receipt.markupChecked !== 1);
+    const pending = formats.filter(format => savedOutputs[format]?.receipt.markupChecked !== OUTPUT_CHECK_VERSION);
     let review = [];
     let reused = true;
     if (pending.length) {
@@ -279,7 +282,7 @@ async function translateSource(source, settings, progress, output = "bilingual")
             throw new Error("任务已停止，或原论文已移到回收站。");
           }
           if (verified.has(format)) {
-            current.push({ ...savedOutputs[format].receipt, markupChecked: 1 });
+            current.push({ ...savedOutputs[format].receipt, markupChecked: OUTPUT_CHECK_VERSION });
             setPref(receiptName, JSON.stringify(current));
             continue;
           }
@@ -294,7 +297,7 @@ async function translateSource(source, settings, progress, output = "bilingual")
           reused = false;
           savedOutputs[format] = { item: attachment };
           // Keep each successful import reusable if another output fails to save.
-          current.push({ fingerprint: fingerprints[format], key: attachment.key, markupChecked: 1 });
+          current.push({ fingerprint: fingerprints[format], key: attachment.key, markupChecked: OUTPUT_CHECK_VERSION });
           setPref(receiptName, JSON.stringify(current));
           if (!source.parentID) {
             await Zotero.DB.executeTransaction(async () => {

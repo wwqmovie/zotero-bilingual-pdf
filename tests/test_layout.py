@@ -1,6 +1,8 @@
 """Run using the installed engine's runtime/python.exe. All requests stay on localhost."""
 
 import json
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 import re
 import subprocess
@@ -15,11 +17,58 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fixture_api import Handler
 from worker import (JobError, PaperTranslator, assemble, clean_inline_markers, clean_llm_reply,
-                    missing_approximate_percentages, normalize_text_fonts, pymupdf)
+                    missing_approximate_percentages, normalize_text_fonts, pymupdf, reuse_outputs)
+from paper_references import reference_repairs
 from paper_tables import restore_numeric_positions
 
 
 class LayoutTests(unittest.TestCase):
+    def test_reflows_overlapping_references_from_the_saved_pair_without_an_api(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, saved = root / "en.pdf", root / "old.pdf"
+            outputs = {"bilingual": root / "pair.pdf", "chinese": root / "zh.pdf"}
+            with pymupdf.open() as document:
+                page = document.new_page(width=298, height=250)
+                page.insert_text((24, 58), "References", fontname="tibo", fontsize=12)
+                page.insert_text((24, 86), "[1] Chen and He. Exploring simple Siamese", fontsize=8)
+                page.insert_text((40, 96), "representation learning. In CVPR, 2021.", fontsize=8)
+                page.insert_text((24, 114), "[2] Wang et al. A source with ID arXiv:2106.13112, 2021.", fontsize=8)
+                page.insert_text((24, 142), "[3] Zhou et al. Images and scenes. In ICCV, 2017.", fontsize=8)
+                page.insert_text((24, 208), "A footer outside the bibliography.", fontsize=8)
+                document.save(source)
+            with pymupdf.open(source) as original, pymupdf.open() as document:
+                page = document.new_page(width=596, height=250)
+                page.show_pdf_page(original[0].rect, original, 0)
+                page.insert_text((322, 58), "参考文献", fontname="china-s", fontsize=12)
+                page.insert_text((322, 86), "[1] Chen and He.", fontsize=8)
+                page.insert_text((349, 86), "探索孪生表示学习。", fontname="china-s", fontsize=8)
+                page.insert_text((338, 96), "In CVPR, 2021.", fontsize=8)
+                page.insert_text((322, 114), "[2] Wang et al. arXiv:210613112, 2021.", fontsize=8)
+                page.insert_text((322, 142), "[3] Zhou et al. In ICCV, 2016.", fontsize=8)
+                page.insert_text((322, 208), "原有页脚", fontname="china-s", fontsize=8)
+                document.save(saved)
+            with pymupdf.open(source) as original, pymupdf.open(saved) as pair:
+                self.assertEqual(len(list(reference_repairs(original, pair, paired=True))), 1)
+            activity = StringIO()
+            with redirect_stdout(activity):
+                self.assertTrue(reuse_outputs(source, {"bilingual": str(saved)}, outputs))
+            self.assertEqual(json.loads(activity.getvalue().splitlines()[-1])["reusedFormats"], [])
+            with (pymupdf.open(source) as original, pymupdf.open(outputs["bilingual"]) as pair,
+                  pymupdf.open(outputs["chinese"]) as chinese):
+                self.assertFalse(list(reference_repairs(original, pair, paired=True)))
+                self.assertEqual(pair[0].get_pixmap(clip=original[0].rect).samples, original[0].get_pixmap().samples)
+                self.assertEqual(pair[0].get_pixmap(clip=(298, 0, 596, 250)).samples, chinese[0].get_pixmap().samples)
+                text = chinese[0].get_text()
+                self.assertEqual(sorted(re.findall(r"\[\d\]", text)), ["[1]", "[2]", "[3]"])
+                self.assertIn("探索孪生表示学习", text)
+                self.assertIn("In CVPR, 2021.", text)
+                self.assertIn("arXiv:2106.13112", text)
+                self.assertNotIn("210613112", text)
+                self.assertIn("Images and scenes. In ICCV, 2017.", text)
+                self.assertNotIn("2016", text)
+                self.assertIn("原有页脚", text)
+
     def test_formula_tokens_remain_distinct_and_missing_percentages_are_flagged(self):
         token, pattern = PaperTranslator.get_formular_placeholder(None, 17)
         self.assertEqual(token, "{v17}")

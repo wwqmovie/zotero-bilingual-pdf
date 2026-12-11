@@ -27,6 +27,7 @@ import pymupdf
 from PIL import Image, ImageDraw
 from babeldoc.format.pdf.document_il.utils.formular_helper import is_formulas_font
 from babeldoc.translator.translator import BaseTranslator, OpenAITranslator, set_translate_rate_limiter
+from paper_references import reference_repairs, repair_references
 from paper_tables import TableLayout, repair_tables
 
 
@@ -360,6 +361,7 @@ def assemble(original, searchable, translated, targets, paired_input=False):
         if leaking:
             pages = "、".join(map(str, leaking[:10]))
             raise JobError(f"译文第 {pages} 页有未识别的排版标记。请重试或更换翻译模型。")
+        repair_references(text_source, right, paired=paired_input)
         documents = {name: stack.enter_context(pymupdf.open()) for name in targets}
         # show_pdf_page embeds vector page content. Flatten visible PDF annotations
         # into this in-memory source copy so printed highlights are kept on the left.
@@ -433,18 +435,19 @@ def reuse_outputs(source, cached, targets):
             try:
                 with pymupdf.open(path) as translation:
                     if matches_source(original, translation, paired) and not marker_leak_pages(original, translation, paired):
-                        checked[name] = path
+                        needs_reflow = next(reference_repairs(original, translation, paired), None) is not None
+                        checked[name] = (path, needs_reflow)
             except (pymupdf.FileNotFoundError, pymupdf.FileDataError):
                 continue
         count = len(original)
     if not checked:
         return False
-    reused = [name for name in targets if name in checked]
-    remaining = {name: path for name, path in targets.items() if name not in checked}
+    reused = [name for name in targets if name in checked and not checked[name][1]]
+    remaining = {name: path for name, path in targets.items() if name not in reused}
     review = []
     try:
         if remaining:
-            name, path = next(iter(checked.items()))
+            name, (path, _) = min(checked.items(), key=lambda result: result[1][1])
             emit("progress", percent=75, stage="正在从已有译本生成 PDF")
             count, review = assemble(source, source, path, remaining, paired_input=name == "bilingual")
     except (pymupdf.FileNotFoundError, pymupdf.FileDataError, JobError):
