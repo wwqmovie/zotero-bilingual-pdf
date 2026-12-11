@@ -235,22 +235,28 @@ async function translateSource(source, settings, progress, output = "bilingual")
     async function savedAttachment(fingerprint) {
       const receipt = receipts.find(r => r.fingerprint === fingerprint);
       const item = receipt && Zotero.Items.getByLibraryAndKey(source.libraryID, receipt.key);
-      if (item && !item.deleted && await item.fileExists()) return item;
+      if (item && !item.deleted && await item.fileExists()) return { receipt, item };
     }
     const formats = outputModes[output].formats;
-    const available = {};
-    for (const format of formats) available[format] = await savedAttachment(fingerprints[format]);
-    const missing = formats.filter(format => !available[format]);
+    const savedOutputs = {};
+    for (const format of formats) savedOutputs[format] = await savedAttachment(fingerprints[format]);
+    const pending = formats.filter(format => savedOutputs[format]?.receipt.markupChecked !== 1);
     let review = [];
-    if (missing.length) {
-      const alternate = Object.keys(pdfFormats).find(format => !missing.includes(format));
-      const cachedItem = alternate && (available[alternate] || await savedAttachment(fingerprints[alternate]));
-      const cachedPath = cachedItem && await cachedItem.getFilePathAsync();
-      const cached = cachedPath ? { format: alternate, path: cachedPath } : undefined;
+    let reused = true;
+    if (pending.length) {
+      const cached = {};
+      for (const format of Object.keys(pdfFormats)) {
+        const saved = savedOutputs[format] || await savedAttachment(fingerprints[format]);
+        const file = saved && await saved.item.getFilePathAsync();
+        if (file) {
+          savedOutputs[format] = saved;
+          cached[format] = file;
+        }
+      }
       const legacy = await savedAttachment(JSON.stringify(sourceAndModel));
-      const previousPair = legacy && await legacy.getFilePathAsync();
+      const previousPair = legacy && await legacy.item.getFilePathAsync();
       const current = receipts.filter(r => {
-        if (missing.some(format => r.fingerprint === fingerprints[format])) return false;
+        if (pending.some(format => r.fingerprint === fingerprints[format])) return false;
         try {
           const [size, mtime] = JSON.parse(r.fingerprint);
           return size === info.size && mtime === info.lastModified;
@@ -259,28 +265,36 @@ async function translateSource(source, settings, progress, output = "bilingual")
       progress({ stage: "正在启动本机排版引擎", percent: 0 });
       review = await withJobDirectory(async work => {
         const status = await runEngine(work, {
-          ...settings, action: "translate", input: path, outputs: missing, cached, previousPair,
+          ...settings, action: "translate", input: path, outputs: pending, cached, previousPair,
         }, progress);
-        for (const format of missing) {
-          if (!await IOUtils.exists(PathUtils.join(work, format + ".pdf"))) {
+        const verified = new Set(status.reusedFormats || []);
+        for (const format of pending) {
+          if (!(verified.has(format) ? cached[format] : await IOUtils.exists(PathUtils.join(work, format + ".pdf")))) {
             throw new Error("未找到已校验的" + pdfFormats[format].title + " PDF。");
           }
         }
         const base = source.attachmentFilename.replace(/\.pdf$/i, "").slice(0, 105);
-        for (const format of missing) {
+        for (const format of pending) {
           if (stopping || source.deleted || source.parentItem?.deleted) {
             throw new Error("任务已停止，或原论文已移到回收站。");
           }
+          if (verified.has(format)) {
+            current.push({ ...savedOutputs[format].receipt, markupChecked: 1 });
+            setPref(receiptName, JSON.stringify(current));
+            continue;
+          }
           const { suffix, title } = pdfFormats[format];
+          const revision = status.upgraded ? " · 表格修订版" : (cached[format] ? " · 排版修订版" : "");
           const attachment = await Zotero.Attachments.importFromFile({
             file: PathUtils.join(work, format + ".pdf"), fileBaseName: base + suffix, contentType: "application/pdf",
-            title: title + " · " + settings.model + (status.upgraded ? " · 表格修订版" : "") + " · " + base,
+            title: title + " · " + settings.model + revision + " · " + base,
             libraryID: source.libraryID,
             ...(source.parentID ? { parentItemID: source.parentID } : { collections: source.getCollections() }),
           });
-          available[format] = attachment;
+          reused = false;
+          savedOutputs[format] = { item: attachment };
           // Keep each successful import reusable if another output fails to save.
-          current.push({ fingerprint: fingerprints[format], key: attachment.key });
+          current.push({ fingerprint: fingerprints[format], key: attachment.key, markupChecked: 1 });
           setPref(receiptName, JSON.stringify(current));
           if (!source.parentID) {
             await Zotero.DB.executeTransaction(async () => {
@@ -294,7 +308,7 @@ async function translateSource(source, settings, progress, output = "bilingual")
         return status.review;
       });
     }
-    return { attachments: formats.map(format => ({ format, item: available[format] })), reused: !missing.length, review };
+    return { attachments: formats.map(format => ({ format, item: savedOutputs[format].item })), reused, review };
   } finally {
     activeItems.delete(source.id);
   }

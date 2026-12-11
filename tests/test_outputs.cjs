@@ -48,8 +48,11 @@ function fixture() {
   api.withJobDirectory = async callback => callback('work');
   api.runEngine = async (work, options) => {
     inputs.push(options);
-    for (const name of options.outputs) files.add(path.posix.join(work, name + '.pdf'));
-    return { review: [] };
+    const reusedFormats = options.outputs.filter(name => options.cached[name]);
+    for (const name of options.outputs) {
+      if (!reusedFormats.includes(name)) files.add(path.posix.join(work, name + '.pdf'));
+    }
+    return { review: [], reusedFormats };
   };
   const run = (mode, config = settings) => api.translateSource(source, config, () => {}, mode);
   function seedBilingual() {
@@ -58,7 +61,7 @@ function fixture() {
     prefs.set(prefName, JSON.stringify({ fingerprint, key: old.key }));
     return old;
   }
-  return { api, attachments, inputs, imports, run, seedBilingual, settings };
+  return { api, attachments, files, inputs, imports, run, seedBilingual, settings };
 }
 
 test('an existing v1.3.2 bilingual receipt can supply a distinct Chinese PDF without replacing either version', async () => {
@@ -66,8 +69,7 @@ test('an existing v1.3.2 bilingual receipt can supply a distinct Chinese PDF wit
   const old = seedBilingual();
   const chinese = await run('chinese');
   assert.deepEqual(Array.from(inputs[0].outputs), ['chinese']);
-  assert.equal(inputs[0].cached.format, 'bilingual');
-  assert.equal(inputs[0].cached.path, old.attachmentFilename);
+  assert.equal(inputs[0].cached.bilingual, old.attachmentFilename);
   assert.equal(imports[0].fileBaseName, 'paper-ZH-only');
   assert.match(imports[0].title, /^中文版 · /);
   assert.equal(api.isSourcePDF(chinese.attachments[0].item), false);
@@ -76,9 +78,32 @@ test('an existing v1.3.2 bilingual receipt can supply a distinct Chinese PDF wit
   assert.equal(both.reused, true);
   assert.equal(both.attachments[0].item, old);
   assert.equal(both.attachments[1].item, chinese.attachments[0].item);
-  assert.equal(inputs.length, 1);
+  assert.deepEqual(Array.from(inputs[1].outputs), ['bilingual']);
+  await run('both');
+  assert.equal(inputs.length, 2);
   await run('chinese', { ...settings, model: 'other-model' });
-  assert.equal(inputs[1].cached, undefined);
+  assert.deepEqual(Object.keys(inputs[2].cached), []);
+});
+
+test('a legacy attachment with leaked markers is replaced in the reuse receipt by a separate revision', async () => {
+  const { api, files, imports, run, seedBilingual } = fixture();
+  const old = seedBilingual();
+  api.runEngine = async () => ({ review: [] });
+  // The staged path is supplied only if the engine writes a repaired PDF.
+  await assert.rejects(run('bilingual'), /未找到已校验/);
+  assert.equal(imports.length, 0);
+  assert.equal(await old.fileExists(), true);
+  api.runEngine = async (work, job) => {
+    assert.equal(job.cached.bilingual, old.attachmentFilename);
+    files.add(path.posix.join(work, 'bilingual.pdf'));
+    return { review: [] };
+  };
+  const revision = await run('bilingual');
+  assert.equal(revision.reused, false);
+  assert.notEqual(revision.attachments[0].item.id, old.id);
+  assert.match(imports[0].title, /排版修订版/);
+  assert.equal((await run('bilingual')).attachments[0].item, revision.attachments[0].item);
+  assert.equal(imports.length, 1);
 });
 
 test('the combined output translates once and can retry an interrupted save from the first attachment', async () => {
@@ -90,13 +115,13 @@ test('the combined output translates once and can retry an interrupted save from
   };
   await assert.rejects(run('both'), /示例保存错误/);
   assert.deepEqual(Array.from(inputs[0].outputs), ['bilingual', 'chinese']);
-  assert.equal(inputs[0].cached, undefined);
+  assert.deepEqual(Object.keys(inputs[0].cached), []);
   assert.equal(imports.length, 1);
 
   attachments.importFromFile = importFile;
   const retried = await run('both');
   assert.deepEqual(Array.from(inputs[1].outputs), ['chinese']);
-  assert.equal(inputs[1].cached.path, 'paper-EN-ZH.pdf');
+  assert.equal(inputs[1].cached.bilingual, 'paper-EN-ZH.pdf');
   assert.deepEqual(Array.from(retried.attachments, ({ format }) => format), ['bilingual', 'chinese']);
   assert.equal(imports.length, 2);
   assert.equal((await run('both')).reused, true);

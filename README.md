@@ -26,9 +26,9 @@
 
 ## 安装
 
-教程以 **Windows x64、Zotero 10 和插件 v1.4.0** 为例。引擎自带 Python 运行时，首次安装会下载并校验约 579 MiB 的引擎压缩包，另有英文 OCR 数据。
+教程以 **Windows x64、Zotero 10 和插件 v1.4.1** 为例。引擎自带 Python 运行时，首次安装会下载并校验约 579 MiB 的引擎压缩包，另有英文 OCR 数据。
 
-1. **下载两个文件。** 打开发布页，在 **Assets** 下下载 `bilingual-paper-1.4.0.xpi` 和 `install-engine.ps1`，放进一个容易找到的文件夹。XPI 用于安装 Zotero 插件，PS1 用于安装本机排版引擎。[最新版本下载页](https://github.com/wwqmovie/zotero-bilingual-pdf/releases/latest)
+1. **下载两个文件。** 打开发布页，在 **Assets** 下下载 `bilingual-paper-1.4.1.xpi` 和 `install-engine.ps1`，放进一个容易找到的文件夹。XPI 用于安装 Zotero 插件，PS1 用于安装本机排版引擎。[最新版本下载页](https://github.com/wwqmovie/zotero-bilingual-pdf/releases/latest)
 2. **打开下载目录的 PowerShell。** 在 Windows 文件资源管理器中打开刚才的文件夹，点击顶部地址栏，输入 `powershell` 并按回车。新窗口会从这个目录开始运行。
 3. **安装引擎。** 在 PowerShell 中依次执行下面两行。等到出现 `Bilingual PDF engine ready in` 和安装路径，再关闭窗口。当前版本的引擎目录是 `%USERPROFILE%\.zotero-bilingual-pdf\engine`。
 
@@ -88,6 +88,7 @@ PDF 解析、英文 OCR 和双语排版都在本机完成。待翻译的文字�
 | 提示原 PDF 不在本机 | 先在 Zotero 中双击原附件，让它完成同步下载。链接附件可通过 Zotero 重新定位文件，再执行翻译。 |
 | 密钥验证失败、提示模型不存在或无权调用 | 核对密钥所属服务、API 基础地址和模型名，以及该账户的模型权限，然后再点「测试连接并启用」。 |
 | 提示余额不足或请求受限 | 查看所选 API 账户的可用余额、额度和速率限制。解除限制后，可以只对失败的论文重试。 |
+| 旧译本正文有 `<b89>` 一类排版标记 | 安装 v1.4.1 后右键英文原件，再选所需输出。插件会核对已有译本的排版标记，发现问题时另存排版修订版。 |
 | 有的图中文字还是英文，或提示核对某几页 | 打开相应页与左侧原文对照。整页英文扫描件会尝试 OCR。嵌在图里的标记、模糊文字和复杂表格可能保留原文，表头太窄时也可能保留英文。 |
 
 在 PowerShell 中运行下面的检查。返回 `True` 表示当前用户主目录里已有该版本的引擎程序。

@@ -9,7 +9,7 @@ import sys
 def translated(text):
     for fragment, result in (
         ("Water reflects light", "水会反射光。"),
-        ("reading layout test", "阅读排版测试"),
+        ("reading layout test", "阅读<b89>排版</b89>测试"),
         ("Observation", "观察记录"),
         ("Method", "实验方法"),
         ("glass of water", "学生把一杯水放在窗边，阳光照到杯子时，桌上的影子移动了。"),

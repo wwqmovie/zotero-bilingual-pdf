@@ -8,8 +8,9 @@ from pathlib import Path
 import re
 import site
 import sys
+import unicodedata
 from urllib.parse import urlsplit
-from collections import Counter
+from collections import Counter, defaultdict
 from contextlib import ExitStack
 from io import BytesIO
 from itertools import groupby
@@ -25,7 +26,7 @@ import openai
 import pymupdf
 from PIL import Image, ImageDraw
 from babeldoc.format.pdf.document_il.utils.formular_helper import is_formulas_font
-from babeldoc.translator.translator import BaseTranslator, set_translate_rate_limiter
+from babeldoc.translator.translator import BaseTranslator, OpenAITranslator, set_translate_rate_limiter
 from paper_tables import TableLayout, repair_tables
 
 
@@ -113,8 +114,67 @@ def emit(kind, **data):
     print(json.dumps({"type": kind, **data}, ensure_ascii=True), flush=True)
 
 
+INLINE_MARKER = re.compile(r"<\s*(/?)\s*b\s*([0-9]+)\s*>", re.IGNORECASE)
+PDF_MARKER = re.compile(r"<\s*/?\s*b\s*[0-9]+\s*>|\{\s*v\s*[0-9]+\s*\}", re.IGNORECASE)
+BATCH_INPUT = "## Here is the input:"
+SINGLE_INPUT = "Now translate the following text:"
+
+
+def clean_inline_markers(source, reply):
+    if not INLINE_MARKER.search(reply):
+        return reply
+    expected = Counter(m.groups() for m in INLINE_MARKER.finditer(source))
+    returned = defaultdict(list)
+    for marker in INLINE_MARKER.finditer(reply):
+        returned[marker[2]].append(marker)
+    keep = set()
+    for ident, markers in returned.items():
+        if expected["/", ident]:
+            # A broken style span can be displayed as plain text; its words remain.
+            if expected["", ident] and [marker[1] for marker in markers] == ["", "/"]:
+                keep.update(marker.start() for marker in markers)
+        else:
+            # A standalone opening marker can represent an equation or other inline glyph.
+            openings = [marker for marker in markers if not marker[1]]
+            keep.update(marker.start() for marker in openings[:expected["", ident]])
+    return INLINE_MARKER.sub(lambda marker: f"<{marker[1]}b{marker[2]}>" if marker.start() in keep else "", reply)
+
+
+def clean_llm_reply(prompt, reply):
+    if not reply or not INLINE_MARKER.search(reply):
+        return reply
+    _, batch, payload = prompt.rpartition(BATCH_INPUT)
+    if not batch:
+        return clean_inline_markers(prompt.rsplit(SINGLE_INPUT, 1)[-1], reply)
+    # Match each response row with its own paragraph. The same number in a different
+    # paragraph or the examples in the prompt cannot authorize a new style marker.
+    fence = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", reply.strip(), re.IGNORECASE | re.DOTALL)
+    try:
+        paragraphs = json.loads(payload)
+        response = json.loads(fence[1] if fence else reply)
+        if not isinstance(paragraphs, list) or not isinstance(response, list):
+            return reply
+        inputs = {row["id"]: row["input"] for row in paragraphs}
+    except (TypeError, ValueError, KeyError):
+        return reply
+    changed = False
+    for row in response:
+        if not isinstance(row, dict) or type(row.get("id")) is not int or not isinstance(row.get("output"), str):
+            continue
+        source = inputs.get(row["id"])
+        if not isinstance(source, str):
+            continue
+        output = clean_inline_markers(source, row["output"])
+        if output != row["output"]:
+            row["output"] = output
+            changed = True
+    return json.dumps(response, ensure_ascii=False) if changed else reply
+
+
 class PaperTranslator(BaseTranslator):
     name = "zotero-paper-v1"
+    # BabelDOC's Chat Completions format keeps formulas distinct from XML style tags.
+    get_formular_placeholder = OpenAITranslator.get_formular_placeholder
 
     def __init__(self, job):
         super().__init__("en", "zh", ignore_cache=False)
@@ -170,6 +230,15 @@ class PaperTranslator(BaseTranslator):
         if text is None:
             return None
         return self.request([{"role": "user", "content": text}])
+
+    def translate(self, text, ignore_cache=False, rate_limit_params=None):
+        reply = super().translate(text, ignore_cache=ignore_cache, rate_limit_params=rate_limit_params)
+        return clean_inline_markers(text, reply)
+
+    def llm_translate(self, text, ignore_cache=False, rate_limit_params=None):
+        # BaseTranslator may return an older, unfiltered response from its cache.
+        reply = super().llm_translate(text, ignore_cache=ignore_cache, rate_limit_params=rate_limit_params)
+        return clean_llm_reply(text, reply)
 
 
 def reconstruct_scan(page, converted, tessdata):
@@ -248,6 +317,37 @@ def searchable_input(source, work):
     return ocr_file
 
 
+def translated_page_clip(page, paired):
+    return pymupdf.Rect(page.rect.width / 2, 0, page.rect.width, page.rect.height) if paired else None
+
+
+def new_markers(original, translation):
+    def counts(text):
+        return Counter(re.sub(r"\s+", "", m[0]).casefold() for m in PDF_MARKER.finditer(text))
+
+    source = counts(original)
+    result = counts(translation)
+    return result - source
+
+
+def marker_leak_pages(source, translation, paired):
+    return [
+        page.number + 1 for original, page in zip(source, translation)
+        if new_markers(original.get_text(), page.get_text(clip=translated_page_clip(page, paired)))
+    ]
+
+
+def missing_approximate_percentages(original, translation):
+    # BabelDOC can recognize an inline formula without drawing it. Check the
+    # printed value when the source gives an explicit approximate percentage.
+    number = r"(\d+(?:\.\d+)?)\s*%"
+    expected = Counter(re.findall(r"[~≈∼]\s*" + number, unicodedata.normalize("NFKC", original)))
+    if not expected:
+        return False
+    printed = Counter(re.findall(number, unicodedata.normalize("NFKC", translation)))
+    return bool(expected - printed)
+
+
 def assemble(original, searchable, translated, targets, paired_input=False):
     chinese = re.compile(r"[\u3400-\u9fff]")
     translated_pages = 0
@@ -256,6 +356,10 @@ def assemble(original, searchable, translated, targets, paired_input=False):
           pymupdf.open(translated) as right, ExitStack() as stack):
         if len(left) != len(right) or not len(left):
             raise JobError("译文页数与原文不一致，已停止保存附件。")
+        leaking = marker_leak_pages(text_source, right, paired_input)
+        if leaking:
+            pages = "、".join(map(str, leaking[:10]))
+            raise JobError(f"译文第 {pages} 页有未识别的排版标记。请重试或更换翻译模型。")
         documents = {name: stack.enter_context(pymupdf.open()) for name in targets}
         # show_pdf_page embeds vector page content. Flatten visible PDF annotations
         # into this in-memory source copy so printed highlights are kept on the left.
@@ -271,7 +375,7 @@ def assemble(original, searchable, translated, targets, paired_input=False):
             if zh.rotation:
                 zh.remove_rotation()
             if paired_input:
-                zh_clip = pymupdf.Rect(zh.rect.width / 2, 0, zh.rect.width, zh.rect.height)
+                zh_clip = translated_page_clip(zh, paired=True)
                 # Remove the left-side objects before importing the translated page.
                 # A visual crop alone leaves the original resources embedded.
                 zh.clip_to_rect(zh_clip)
@@ -286,9 +390,13 @@ def assemble(original, searchable, translated, targets, paired_input=False):
                     page.show_pdf_page(pymupdf.Rect(0, 0, w, h), left, index)
                 if zh.get_contents():
                     page.show_pdf_page(pymupdf.Rect(offset, 0, offset + w, h), right, index, clip=zh_clip)
-            if chinese.search(zh.get_text(clip=zh_clip)):
+            text = zh.get_text(clip=zh_clip)
+            original_text = text_source[index].get_text()
+            if chinese.search(text):
                 translated_pages += 1
-            elif len(re.findall(r"[A-Za-z]{3,}", text_source[index].get_text())) >= 15:
+                if missing_approximate_percentages(original_text, text):
+                    review.append(index + 1)
+            elif len(re.findall(r"[A-Za-z]{3,}", original_text)) >= 15:
                 review.append(index + 1)
         if not translated_pages:
             raise JobError("生成的译文未检测到中文，请检查模型输出或原文的文字识别结果。")
@@ -312,20 +420,36 @@ def matches_source(source, translation, paired):
     )
 
 
-def reuse_output(source, cached, targets):
+def reuse_outputs(source, cached, targets):
     if not cached:
         return False
-    path = Path(cached["path"])
-    paired = cached["format"] == "bilingual"
+    checked = {}
+    with pymupdf.open(source) as original:
+        if original.needs_pass:
+            return False
+        for name, file in cached.items():
+            path = Path(file)
+            paired = name == "bilingual"
+            try:
+                with pymupdf.open(path) as translation:
+                    if matches_source(original, translation, paired) and not marker_leak_pages(original, translation, paired):
+                        checked[name] = path
+            except (pymupdf.FileNotFoundError, pymupdf.FileDataError):
+                continue
+        count = len(original)
+    if not checked:
+        return False
+    reused = [name for name in targets if name in checked]
+    remaining = {name: path for name, path in targets.items() if name not in checked}
+    review = []
     try:
-        with pymupdf.open(source) as original, pymupdf.open(path) as translation:
-            if original.needs_pass or not matches_source(original, translation, paired):
-                return False
-        emit("progress", percent=75, stage="正在从已有译本生成 PDF")
-        count, review = assemble(source, source, path, targets, paired_input=paired)
+        if remaining:
+            name, path = next(iter(checked.items()))
+            emit("progress", percent=75, stage="正在从已有译本生成 PDF")
+            count, review = assemble(source, source, path, remaining, paired_input=name == "bilingual")
     except (pymupdf.FileNotFoundError, pymupdf.FileDataError, JobError):
         return False
-    emit("result", translatedPages=count, review=review, tables=0)
+    emit("result", translatedPages=count, review=review, tables=0, reusedFormats=reused)
     return True
 
 
@@ -337,7 +461,7 @@ def upgrade_pair(path, original, searchable, work, layout, translator, targets):
     except (OSError, RuntimeError):
         return False
     with pair, pymupdf.open(searchable) as source:
-        if not matches_source(source, pair, paired=True):
+        if not matches_source(source, pair, paired=True) or marker_leak_pages(source, pair, paired=True):
             return False
         emit("progress", percent=18, stage="复用原有正文译文，识别原表格")
         layout.detect(source)
@@ -408,7 +532,7 @@ def main():
             raise JobError("不支持所选的 PDF 输出格式。")
         targets = {name: Path(job["work"]) / (name + ".pdf") for name in formats}
         emit("progress", percent=1, stage="正在读取 PDF")
-        if reuse_output(Path(job["input"]), job.get("cached"), targets):
+        if reuse_outputs(Path(job["input"]), job.get("cached"), targets):
             return
     translator = PaperTranslator(job)
     try:

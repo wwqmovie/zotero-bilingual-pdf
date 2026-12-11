@@ -14,11 +14,57 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fixture_api import Handler
-from worker import assemble, normalize_text_fonts, pymupdf
+from worker import (JobError, PaperTranslator, assemble, clean_inline_markers, clean_llm_reply,
+                    missing_approximate_percentages, normalize_text_fonts, pymupdf)
 from paper_tables import restore_numeric_positions
 
 
 class LayoutTests(unittest.TestCase):
+    def test_formula_tokens_remain_distinct_and_missing_percentages_are_flagged(self):
+        token, pattern = PaperTranslator.get_formular_placeholder(None, 17)
+        self.assertEqual(token, "{v17}")
+        self.assertIsNotNone(re.fullmatch(pattern, "{ v 17 }"))
+        self.assertEqual(clean_inline_markers("The score is {v17}.", "得分为{v17}<b4>。"), "得分为{v17}。")
+        original = "The number fell by ∼31% and duration by ≈61%."
+        self.assertTrue(missing_approximate_percentages(original, "数量减少了%，用时减少了 61%。"))
+        self.assertFalse(missing_approximate_percentages(original, "数量约减少31％，用时约减少61％。"))
+
+    def test_marker_filter_preserves_real_styles_and_equations_per_paragraph(self):
+        original = "Use <b1>bold</b1> with equation <b7>."
+        answer = "使用<b1>粗体</b1>及公式<b7><b7>，结束<b81></b81>。"
+        self.assertEqual(clean_inline_markers(original, answer), "使用<b1>粗体</b1>及公式<b7>，结束。")
+        self.assertEqual(clean_inline_markers(original, "<b1>缺失结束标记"), "缺失结束标记")
+        prompt = "Examples use <b89>bold</b89>.\n## Here is the input:\n" + json.dumps([
+            {"id": 0, "input": original},
+            {"id": 1, "input": "A plain paragraph."},
+        ])
+        reply = "```json\n" + json.dumps([
+            {"id": 0, "output": answer},
+            {"id": 1, "output": "<b1>一段正文</b1><b89>。"},
+        ]) + "\n```"
+        outputs = [row["output"] for row in json.loads(clean_llm_reply(prompt, reply))]
+        self.assertEqual(outputs, ["使用<b1>粗体</b1>及公式<b7>，结束。", "一段正文。"])
+
+    def test_assemble_checks_the_translated_side_and_keeps_literal_example_tags(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, translated, result = (root / name for name in ("en.pdf", "zh.pdf", "result.pdf"))
+            with pymupdf.open() as document:
+                page = document.new_page(width=270, height=200)
+                page.insert_text((30, 55), "Literal code example <b23>.")
+                document.save(source)
+            for marker, fails in (("<b23>", False), ("<b89>", True)):
+                with pymupdf.open() as document:
+                    page = document.new_page(width=540, height=200)
+                    page.insert_text((30, 55), "Original side ignored <b81>.")
+                    page.insert_text((300, 55), "示例", fontname="china-s")
+                    page.insert_text((340, 55), marker)
+                    document.save(translated)
+                if fails:
+                    with self.assertRaisesRegex(JobError, "第 1 页"):
+                        assemble(source, source, translated, {"chinese": result}, paired_input=True)
+                else:
+                    self.assertEqual(assemble(source, source, translated, {"chinese": result}, paired_input=True), (1, []))
     def test_legacy_pair_rebuild_preserves_original_left_and_numeric_positions(self):
         with TemporaryDirectory() as tmp:
             directory = Path(tmp)
@@ -141,14 +187,14 @@ class LayoutTests(unittest.TestCase):
             cached = folder / "cached"
             cached.mkdir()
             job = dict(action="translate", input=str(source), work=str(cached), outputs=["chinese"],
-                       cached={"format": "bilingual", "path": str(folder / "bilingual.pdf")})
+                       cached={"bilingual": str(folder / "bilingual.pdf")})
             proc = subprocess.run([sys.executable, str(ROOT / "worker.py")], input=json.dumps(job),
                                   text=True, capture_output=True, timeout=45)
             self.assertEqual(proc.returncode, 0, proc.stdout[-900:])
             rebuilt = folder / "rebuilt"
             rebuilt.mkdir()
             job.update(work=str(rebuilt), outputs=["bilingual"],
-                       cached={"format": "chinese", "path": str(cached / "chinese.pdf")})
+                       cached={"chinese": str(cached / "chinese.pdf")})
             proc = subprocess.run([sys.executable, str(ROOT / "worker.py")], input=json.dumps(job),
                                   text=True, capture_output=True, timeout=45)
             self.assertEqual(proc.returncode, 0, proc.stdout[-900:])
@@ -169,6 +215,7 @@ class LayoutTests(unittest.TestCase):
                         self.assertEqual(page.rect, en.rect)
                         self.assertRegex(page.get_text(), r"[\u3400-\u9fff]")
                         self.assertNotIn("A reading layout test", page.get_text())
+                        self.assertNotRegex(page.get_text(), r"</?b\d+>")
                         self.assertEqual(both.get_pixmap(clip=right).samples, page.get_pixmap().samples)
                 self.assertEqual(len(from_pair[1].get_images()), len(mono[1].get_images()))
                 # Long English line reaches this patch. The shorter Chinese line ends before it.
